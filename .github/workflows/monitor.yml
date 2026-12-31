@@ -2,11 +2,16 @@ name: Monitor Sofiia Tickets
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
     inputs:
       test_telegram:
         description: 'Отправить тестовое сообщение в Telegram'
+        required: false
+        type: boolean
+        default: false
+      loop_mode:
+        description: 'Проверять 4 минуты каждые 30 сек'
         required: false
         type: boolean
         default: false
@@ -32,6 +37,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TEST_TELEGRAM: ${{ inputs.test_telegram || 'false' }}
+          LOOP_MODE: ${{ inputs.loop_mode || 'false' }}
         run: |
           python3 - <<'PY'
           import html, json, os, random, re, time
@@ -44,9 +50,9 @@ jobs:
           TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
           CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
           UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-          IS_SCHEDULE = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+          RUN_LOOP = os.environ.get("GITHUB_EVENT_NAME") == "schedule" or os.environ.get("LOOP_MODE", "").lower() == "true"
           CHECK_EVERY = 30
-          LOOP_SECONDS = 240 if IS_SCHEDULE else 0
+          LOOP_SECONDS = 240 if RUN_LOOP else 0
 
           def fetch(url):
               req = Request(url, headers={"User-Agent": UA, "Cache-Control": "no-cache"})
@@ -119,7 +125,12 @@ jobs:
                       for sid, info in slots.items():
                           if info["sold_out"]:
                               continue
-                          slot_html = re.sub(r"\s+", " ", fetch(info["url"])).casefold()
+                          try:
+                              slot_html = re.sub(r"\s+", " ", fetch(info["url"])).casefold()
+                          except Exception as exc:
+                              print(f"[#{attempt}] WARN slot {sid}: {exc}", flush=True)
+                              available[sid] = info
+                              continue
                           if "всі квитки закінчилися" not in slot_html:
                               available[sid] = info
                       new_ids = sorted(set(available) - old_ids, key=lambda x: int(x))
