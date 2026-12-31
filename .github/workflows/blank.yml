@@ -11,10 +11,14 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: sofiia-monitor
+  cancel-in-progress: false
+
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - name: Restore state
         uses: actions/cache/restore@v4
@@ -30,7 +34,7 @@ jobs:
           TEST_TELEGRAM: ${{ inputs.test_telegram || 'false' }}
         run: |
           python3 - <<'PY'
-          import html, json, os, re
+          import html, json, os, random, re, time
           from pathlib import Path
           from urllib.parse import urljoin
           from urllib.request import Request, urlopen
@@ -40,6 +44,9 @@ jobs:
           TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
           CHAT_ID = os.environ["TELEGRAM_CHAT_ID"].strip()
           UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+          IS_SCHEDULE = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+          CHECK_EVERY = 30
+          LOOP_SECONDS = 240 if IS_SCHEDULE else 0
 
           def fetch(url):
               req = Request(url, headers={"User-Agent": UA, "Cache-Control": "no-cache"})
@@ -69,44 +76,6 @@ jobs:
               print("TEST_SENT")
               raise SystemExit(0)
 
-          page = fetch(EVENT_URL)
-          cells = re.findall(r'<div class="calendar-two-td[^"]*">(.*?)</div>\s*</td>', page, re.S)
-          slots = {}
-          for cell in cells:
-              m_month = re.search(r'class="[^"]*\bsmall\b[^"]*">([^<]+)</div>', cell)
-              m_day = re.search(r'class="[^"]*\bh5\b[^"]*">([^<]+)</div>', cell)
-              date_label = f"{(m_day.group(1).strip() if m_day else '')} {(m_month.group(1).strip() if m_month else '')}".strip()
-              for href, span_cls, time_txt in re.findall(r'<a\s+href="([^"]*id_date=\d+[^"]*)"[^>]*>\s*<span\s+class="([^"]*)"[^>]*>([^<]+)</span>', cell, re.S):
-                  slot_id = re.search(r'id_date=(\d+)', href).group(1)
-                  slots[slot_id] = {
-                      "id": slot_id,
-                      "url": urljoin(EVENT_URL, href),
-                      "label": f"{date_label} {time_txt.strip()}".strip(),
-                      "sold_out": "date-sold-out" in span_cls,
-                  }
-
-          for href in re.findall(r'href="([^"]*id_date=\d+[^"]*)"', page):
-              m = re.search(r'id_date=(\d+)', href)
-              if m and m.group(1) not in slots:
-                  slots[m.group(1)] = {
-                      "id": m.group(1),
-                      "url": urljoin(EVENT_URL, href),
-                      "label": f"Слот {m.group(1)}",
-                      "sold_out": False,
-                  }
-
-          if not slots:
-              print("WARNING: 0 slots parsed")
-              raise SystemExit(0)
-
-          available = {}
-          for sid, info in slots.items():
-              if info["sold_out"]:
-                  continue
-              slot_html = re.sub(r"\s+", " ", fetch(info["url"])).casefold()
-              if "всі квитки закінчилися" not in slot_html:
-                  available[sid] = info
-
           old_ids = set()
           if STATE_FILE.is_file():
               try:
@@ -114,19 +83,63 @@ jobs:
               except Exception:
                   old_ids = set()
 
-          new_ids = sorted(set(available) - old_ids, key=lambda x: int(x))
-          print(f"Total: {len(slots)}, Available: {len(available)}, New: {len(new_ids)}")
-
-          if new_ids:
-              lines = ["<b>Появились свободные слоты!</b>", ""]
-              for sid in new_ids:
-                  s = available[sid]
-                  lines.append(f'• <a href="{html.escape(s["url"], quote=True)}">{html.escape(s["label"])}</a>')
-              lines.extend(["", f'<a href="{EVENT_URL}">Открыть страницу события</a>'])
-              send_tg("\n".join(lines))
-              print("NOTIFICATION_SENT")
-
-          STATE_FILE.write_text(json.dumps({"ids": sorted(available)}), encoding="utf-8")
+          deadline = time.monotonic() + LOOP_SECONDS
+          attempt = 0
+          while True:
+              attempt += 1
+              try:
+                  page = fetch(EVENT_URL)
+                  cells = re.findall(r'<div class="calendar-two-td[^"]*">(.*?)</div>\s*</td>', page, re.S)
+                  slots = {}
+                  for cell in cells:
+                      m_month = re.search(r'class="[^"]*\bsmall\b[^"]*">([^<]+)</div>', cell)
+                      m_day = re.search(r'class="[^"]*\bh5\b[^"]*">([^<]+)</div>', cell)
+                      date_label = f"{(m_day.group(1).strip() if m_day else '')} {(m_month.group(1).strip() if m_month else '')}".strip()
+                      for href, span_cls, time_txt in re.findall(r'<a\s+href="([^"]*id_date=\d+[^"]*)"[^>]*>\s*<span\s+class="([^"]*)"[^>]*>([^<]+)</span>', cell, re.S):
+                          slot_id = re.search(r'id_date=(\d+)', href).group(1)
+                          slots[slot_id] = {
+                              "id": slot_id,
+                              "url": urljoin(EVENT_URL, href),
+                              "label": f"{date_label} {time_txt.strip()}".strip(),
+                              "sold_out": "date-sold-out" in span_cls,
+                          }
+                  for href in re.findall(r'href="([^"]*id_date=\d+[^"]*)"', page):
+                      m = re.search(r'id_date=(\d+)', href)
+                      if m and m.group(1) not in slots:
+                          slots[m.group(1)] = {
+                              "id": m.group(1),
+                              "url": urljoin(EVENT_URL, href),
+                              "label": f"Слот {m.group(1)}",
+                              "sold_out": False,
+                          }
+                  if not slots:
+                      print(f"[#{attempt}] WARNING: 0 slots parsed", flush=True)
+                  else:
+                      available = {}
+                      for sid, info in slots.items():
+                          if info["sold_out"]:
+                              continue
+                          slot_html = re.sub(r"\s+", " ", fetch(info["url"])).casefold()
+                          if "всі квитки закінчилися" not in slot_html:
+                              available[sid] = info
+                      new_ids = sorted(set(available) - old_ids, key=lambda x: int(x))
+                      print(f"[#{attempt}] Total: {len(slots)}, Available: {len(available)}, New: {len(new_ids)}", flush=True)
+                      if new_ids:
+                          lines = ["<b>Появились свободные слоты!</b>", ""]
+                          for sid in new_ids:
+                              s = available[sid]
+                              lines.append(f'• <a href="{html.escape(s["url"], quote=True)}">{html.escape(s["label"])}</a>')
+                          lines.extend(["", f'<a href="{EVENT_URL}">Открыть страницу события</a>'])
+                          send_tg("\n".join(lines))
+                          print(f"[#{attempt}] NOTIFICATION_SENT", flush=True)
+                      old_ids = set(available)
+                      STATE_FILE.write_text(json.dumps({"ids": sorted(old_ids)}), encoding="utf-8")
+              except Exception as exc:
+                  print(f"[#{attempt}] ERROR: {exc}", flush=True)
+              remaining = deadline - time.monotonic()
+              if remaining < CHECK_EVERY:
+                  break
+              time.sleep(CHECK_EVERY + random.uniform(0, 5))
           PY
 
       - name: Save state
